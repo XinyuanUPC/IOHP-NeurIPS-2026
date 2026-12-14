@@ -1,0 +1,17 @@
+__pycache__/
+*.py[cod]
+*.blend[0-9]*
+.venv/
+.env
+.env.*
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+/result/
+/assets/
+*.glb
+*.obj
+*.pkl
+/trellis2/*
+!/trellis2/.gitkeep
