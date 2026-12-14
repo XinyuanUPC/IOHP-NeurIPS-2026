@@ -1,0 +1,17 @@
+You are responsible for generating images for the following nine furniture items:
+
+[Furniture List]
+
+Generate a single image arranged as a uniform 3×3 grid of nine equal-sized sub-images. Each sub-image corresponds to one piece of furniture from the list. If fewer than nine items are provided, leave the remaining grid cells blank. The layout must strictly follow the 3×3 grid with consistent sizing and alignment.
+
+If the input contains a reference image, you must extract the appearance of the corresponding furniture from the image and generate each item independently.
+
+Image Requirements
+
+1. The image should be clean and well-organized, with a minimal background. Each furniture item should appear realistic. Light-colored or white backgrounds are preferred.
+
+2. Each sub-image must contain only the furniture itself in its original product form, without any additional objects or decorations.
+
+3. For planar objects such as posters or carpets, generate a clean 2D texture image directly without perspective or surrounding context.
+
+4. If no explicit design description is provided, incorporate diverse combinations of materials, colors, and design styles to enhance visual variety.

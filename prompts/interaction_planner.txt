@@ -1,6 +1,113 @@
-Return a single JSON object with poses, Pr, Se, Re, IU, layouts, seat, approach_offset, views and strict_support. Use the supplied scene, asset sizes in meters, pose limits in degrees and template poses. Use [] or {} for empty fields.
-poses maps pose names to 11 angles in order: left knee, right knee, left hip pitch and yaw, right hip pitch and yaw, trunk pitch, left arm pitch and yaw, right arm pitch and yaw. Arms are relative to the trunk. Right outward yaw is negative.
-Pr contains one row per large instance [id, assetKey, kind, poseName, wall]. Use unique a-prefixed IDs. Kind S means seated, A approach, V view. Wall is 0 for free placement or 1 for back against wall. For V append viewing distance and bottom elevation in meters. Use the asset keys from the scene, repeating each according to counts (default 1).
-Se contains one row per small instance [id, assetKey, 1, 1, visibilityRequired, u, v]. Use unique b-prefixed IDs, numeric visibility 0 or 1, normalized surface coordinates u,v. Re assigns each small ID exactly once as [supportID, mode, smallID]. Mode S is a top surface, C a shelf, A a front surface. Wall decorations use wall0, wall1, wall2 or wall3 for south, east, north or west with mode A. views contains [smallID, poseName, distance] for artwork. Keep the full eye-to-four-corner viewing cone clear.
-IU contains [tableID, seatID, seatedReachPoseName] for each seated interaction. Assign every relevant chair or sofa to its table. Center the main object at [0.5,0.5]; keep decorations to the side. The hand should reach the nearest object to the center or the center of an empty table with minimal forward lean and knee clearance. Keep each seated unit together and route walking around it. seat maps seat IDs to forward hip offsets in meters. approach_offset maps furniture IDs to lateral standing offsets. Set strict_support to true.
-layouts contains five candidates. Each is an array of [x,y,yaw] rows in Pr order. Use bottom centers, origin at southwest, clockwise yaw in multiples of 90 degrees from facing south. Room dimensions are fixed. Respect measured extents, the requested object counts and physical scale. Keep groups compact, avoid large unused floor areas, preserve circulation between groups and never enlarge the room. Return JSON only.
+You are an expert interior layout planner. Your task is to convert a structured room specification and a set of objects into a scene initialization. The Interaction-Oriented Human Proxy (IOHP) is a geometric representation that helps you design interaction-aware layouts. The documentation and example parameters of IOHP are provided below:
+
+Reconstructed IOHP parameter guide
+Use eight capsules: trunk, head, two thighs, two lower legs and two arms. The eye anchor lies on the head axis. The 11 joint angles are in degrees, in this order:
+[left knee, right knee, left hip pitch, left hip yaw, right hip pitch, right hip yaw, trunk pitch, left arm pitch, left arm yaw, right arm pitch, right arm yaw].
+Knees [0,120], hip pitch [-40,120], left/right hip yaw [-60,100] and [-100,60], trunk [-10,60], arm pitch [-60,120], left/right arm yaw [-60,90] and [-90,60]. Zero denotes extension. The shank uses hip pitch minus knee flexion. Arm rotations are relative to the trunk. Positive trunk pitch leans forward. Outward yaw is positive on the left and negative on the right. Global heading is separate.
+Standing: [0,0,0,4,0,-4,0,0,8,0,-8].
+Sitting: [90,90,90,8,90,-8,5,30,10,30,-10].
+Reaching: [4,4,5,4,5,-4,5,65,10,25,-8].
+Select a pose that preserves contact, knee clearance and natural reach. Use the supplied templates and measured sizes for the actual room.
+
+Unless otherwise specified, generate one set of IOHPs and five distinct sets of layout parameters, exploring varied object orientations and spatial configurations. All units are in meters.
+
+Input Format:
+
+    - Room specification (geometry, walls, doors, environment constraints)
+    - (Optional) scene image; if provided, you must refer to the layout shown in the image.
+    - Large furniture $\mathcal{O}^{L}$, each represented as $(Key, Category,Caption, L, W, H)$
+    - Small objects $\mathcal{O}^{S}$, each represented as $( Key, Category,Caption, L, W, H)$
+    - (Optional) images of assets, displayed sequentially in a 3×3 grid.
+    - Mode flag $m \in \{generate, retrieve\}$
+
+Output Format:
+
+    - Pr: layout of large furniture with their IOHP parameters
+    - Se: small object configuration
+    - Re: relations between objects
+    - IU: interaction units and their IOHPs
+
+\textbf{1. Definition of Pr (Large Furniture Layout with IOHP)}
+
+Each entry follows:
+
+a<ID>|Key|Cx|Cy|R_o|S|Wall|R_h|r|T|N
+
+    - <ID>: object index, starting from 0 and increasing sequentially.
+    - $(Cx, Cy)$: planar position in the room, where the lower-left corner is $(0,0)$
+    - $R_o$: object clockwise orientation angle $\in [0,359]$, where $0$ denotes no rotation and the object faces the front wall by default. Multiples of $90$ are recommended.
+    - $S$: scaling factor
+
+        - predicted if $m=generate$. When image input is available, predict based on the image, mainly by judging the appropriate object height.
+        - fixed to 1 if $m=retrieve$
+
+    - $Wall$: whether the object should be placed against a wall, where $1$ indicates yes with the back side attached to the wall, $0$ indicates no, and a specific wall can be explicitly specified from \{front, back, left, right\}.
+
+    - $T \in \{S, A, V\}$: interaction type of the IOHP, including support, attach, and non-contact interaction. For example, S can represent sitting on a chair, A can represent opening a cabinet, and V can represent observing a sculpture.
+
+- $R_h$: global orientation of the IOHP ($auto$: facing the object for attach, and aligned with the object for support; can also be specified in degrees)
+
+- $\boldsymbol{r}$: 11-DoF local pose parameters of the IOHP. You should infer appropriate pose parameters that form realistic interactions, such as:
+
+    - sitting for chairs / sofas
+    - opening or using cabinets / wardrobes
+    - reaching or leaning for desks / tables
+
+If an existing IOHP corresponds to the same interaction pose as the current one, you may reference it using $a<ID>c$ to avoid redundant inference.
+
+- $N$ (optional): when $T = V$, $N$ denotes a reasonable interaction distance between the IOHP and the target object, measured in meters.
+    - Encourage repeated use of identical furniture items when appropriate (e.g., paired nightstands or multiple identical chairs around a dining table).
+
+\textbf{2. Definition of Se (Small Object Configuration)}
+
+Each entry follows:
+
+b<ID>|Key|R|S|V|Cx|Cy
+
+   - $R$: orientation constraint, where 0 indicates no orientation constraint (default), and 1 fixes the object orientation to align with its supporting object or attached surface, mainly for functional objects such as printers or laptops.
+    - $V$: visibility requirement, where 1 indicates that the object must remain fully visible, and 0 indicates no visibility constraint (default).
+    - $(Cx, Cy)$ (optional): only used when it is necessary to specify the relative position of a small object (e.g., a wall clock). In this case, $(Cx, Cy)$ represents the normalized coordinates on the attachment surface, where the lower-left corner is $(0,0)$ and the upper-right corner is $(1,1)$.
+
+\textbf{3. Definition of Re (Relations)}
+
+Each relation follows:
+
+a<ID>(or wall<ID>)|T|b<ID>
+
+    - T $\in \{S, A, C\}$: S for support (on top), A for attachment (side or wall), and C for containment (inside).
+    - All small objects must be assigned to a valid supporting object or wall
+    - Relations must reflect realistic usage while maximizing diversity whenever possible.
+
+\textbf{4. Interaction Units (IU)}
+
+For each interaction group:
+
+a<ID> (target) \;\leftarrow\; \{a<ID> (anchor)_i,\, r_i\}_{i=1}^{N}
+
+    - $r_i$ denotes the parameters of the IOHP when supported by anchor $a_i$, where the anchor refers to the object that directly supports the human (e.g., chair, sofa), and the target denotes the object being interacted with (e.g., desk, table).
+
+    - For each IU, identical poses only need to be inferred once, using the first occurrence, and are separated by commas.
+
+    - Each IU contains exactly one target object and one or more anchor objects.
+
+    - Identify as many potential interaction units in the scene as possible, particularly human-supporting furniture such as chairs and sofas.
+
+5. Layout and Interaction Principles
+
+    - Ensure accessibility and navigable free space, avoid collisions between objects
+    - Avoid congestion by preventing furniture from clustering too tightly, and distribute objects as evenly as possible
+    - For wall-attached furniture, prefer distributing them across different walls rather than concentrating on a single wall
+
+6. Example output (reconstructed)
+
+For a shared study (3.6 x 3.2 x 2.8 m, central front entrance), use two writing desks [1.389,0.624,0.789], two office chairs [0.654,0.676,0.907] and two books [0.144,0.202,0.021]. The first layout is in Pr. The four alternatives share its interaction parameters. Adapt all IDs, objects and numbers to the actual request.
+Output:
+{
+  "Pr": [["a0", "desk", 0.9, 2.888, 0, 1, 1, "auto", [41, 41, 20, 0, 20, 0, 48, 62, -8, 62, 8], "A"], ["a1", "chair", 0.72, 2.08, 180, 1, 0, "auto", [85, 85, 83, 0, 83, 0, 4, 63, -8, 63, 8], "S"], ["a2", "desk", 2.7, 2.888, 0, 1, 1, "auto", "a0c", "A"], ["a3", "chair", 2.52, 2.08, 180, 1, 0, "auto", "a1c", "S"]],
+  "Se": [["b0", "book", 1, 1, 0, 0.5, 0.5], ["b1", "book", 1, 1, 0, 0.5, 0.5]],
+  "Re": [["a0", "S", "b0"], ["a2", "S", "b1"]],
+  "IU": [{"target": "a0", "anchors": [["a1", [83, 83, 83, 0, 83, 0, 8, 68, 1, 68, -1]]]}, {"target": "a2", "anchors": [["a3", [83, 83, 83, 0, 83, 0, 8, 68, 1, 68, -1]]]}],
+  "views": [],
+  "approach_offset": {"a0": 0.45, "a2": 0.45},
+  "alternatives": [[[0.312, 2.35, 270], [1.12, 2.17, 90], [3.288, 2.35, 90], [2.48, 2.53, 270]], [[0.312, 1.25, 270], [1.12, 1.07, 90], [2.64, 2.888, 0], [2.46, 2.08, 180]], [[0.94, 2.888, 0], [0.76, 2.08, 180], [3.288, 1.22, 90], [2.48, 1.4, 270]], [[0.312, 1.05, 270], [1.12, 0.87, 90], [3.288, 1.05, 90], [2.48, 1.23, 270]]]
+}
