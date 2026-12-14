@@ -20,8 +20,9 @@ Xinyuan Chen, Mingwen Shao\*, Qiao Zhang, Qinglin Zhan, Xiang Lv, Boyuan Yang, J
 **Not yet complete**
 
 - Quantitative evaluation and benchmark scripts.
+- Improve code logic, enhance algorithm stability, and adapt to cutting-edge LLM.
 
-We made minor adjustments to the code logic to accommodate GPT 6.2 sol and later versions.
+We made minor adjustments to the code logic to accommodate GPT 6.2 and later versions.
 
 ## Setup
 
