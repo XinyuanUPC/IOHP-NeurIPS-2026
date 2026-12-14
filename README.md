@@ -54,3 +54,5 @@ blender -b --factory-startup --python-exit-code 1 -P main.py -- <input> <asset s
 - `--no-render` skips image rendering.
 
 Open `scene.blend` and enable the IOHP collection to inspect the proxies. Object transforms and proxy poses are stored in `layout.json`.
+
+We recommend adding requirements for the number of furniture items and room size to the input to obtain a better scenario.
