@@ -20,9 +20,8 @@ Xinyuan Chen, Mingwen Shao\*, Qiao Zhang, Qinglin Zhan, Xiang Lv, Boyuan Yang, J
 **Not yet complete**
 
 - Quantitative evaluation and benchmark scripts.
-- Improve code logic, enhance algorithm stability, and adapt to cutting-edge LLM.
 
-We made minor adjustments to the code logic to accommodate GPT 6.2 and later versions.
+We made minor adjustments to the code logic to accommodate GPT 6.2 sol and later versions.
 
 ## Setup
 
@@ -40,6 +39,10 @@ Pass `--catalog <path>` for a JSON catalog mapping labels to lists of asset reco
 
 Set up TRELLIS.2 in [trellis2/](trellis2/) and pass the worker base URL with `--trellis-url`. The worker accepts `input_text` at `POST /generate` and returns a GLB or a `job_id` with HTTP 202. For queued jobs, `GET /job/{id}` returns HTTP 202 while processing and a GLB when ready. When both sources are enabled, exact catalog matches take priority.
 
+**Optional image generation**
+
+Set `IOHP_IMAGE_MODEL` for image generation or editing. The image endpoint must return `b64_json`. Set `IOHP_IMAGE_BASE` and `IOHP_IMAGE_KEY` for a separate service.
+
 ## Usage
 
 Run from the repository root. Choose one input and at least one asset source.
@@ -50,9 +53,11 @@ blender -b --factory-startup --python-exit-code 1 -P main.py -- <input> <asset s
 
 - `--prompt "<description>"` parses the scene and plans interactions using the model API.
 - `--input <directory>` reuses saved `parser.json` and `planner.json` without calling the model.
+- `--reference <image>` supplies a scene reference to both planning stages with `--prompt`. Use a vision-capable model.
+- `--count N` or `--count MIN MAX` constrains the number of primary furniture instances with `--prompt`.
+- `--asset-images` generates reference grids for missing assets. The TRELLIS.2 worker must accept a base64 PNG in `input_image` alongside `input_text`.
+- `--textures tile` or `--textures full` generates wall and floor maps.
 - `--out` sets the output directory. The default is `result/`.
 - `--no-render` skips image rendering.
 
 Open `scene.blend` and enable the IOHP collection to inspect the proxies. Object transforms and proxy poses are stored in `layout.json`.
-
-We recommend adding requirements for the number of furniture items and room size to the input to obtain a better scenario.

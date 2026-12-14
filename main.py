@@ -7,6 +7,8 @@ sys.path.insert(0, str(root))
 sys.dont_write_bytecode = True
 from iohp.assets import instantiate, catalog_index
 from iohp.model import run_stage
+from iohp.schema import normalize_plan
+from iohp.images import prepare
 from iohp.contact import initialize
 from iohp.solver import Solver, walkers, front_corners
 from iohp.render import draw
@@ -62,6 +64,10 @@ def main():
     source.add_argument("--prompt")
     parser.add_argument("--catalog", type=Path)
     parser.add_argument("--trellis-url")
+    parser.add_argument("--reference", type=Path)
+    parser.add_argument("--count", type=int, nargs="+")
+    parser.add_argument("--asset-images", action="store_true")
+    parser.add_argument("--textures", choices=["tile", "full"])
 
     parser.add_argument("--out", type=Path, default=root / "result")
     parser.add_argument("--front", type=Path)
@@ -76,6 +82,13 @@ def main():
     index = catalog_index(args.catalog, args.front)
     if not index and not args.trellis_url:
         parser.error("Specify --catalog, --front or --trellis-url")
+    refs = [args.reference] if args.reference else []
+    eta = args.count
+    if eta:
+        if args.input or len(eta) > 2 or min(eta) < 1 or eta[0] > eta[-1]:
+            parser.error("--count requires --prompt and a positive count or min max")
+        eta = [eta[0], eta[-1]]
+    mode = "generate" if args.trellis_url else "retrieve"
     if args.input:
         meta = json.loads((args.input / "parser.json").read_text(encoding="utf-8-sig"))
     else:
@@ -86,10 +99,14 @@ def main():
             dict(
                 request=args.prompt,
                 catalog=sorted(index),
-                generation=bool(args.trellis_url),
+                mode=mode,
+                eta=eta,
+                reference_image=bool(refs),
             ),
+            images=refs,
         )
-    assets = instantiate(meta, index, args.trellis_url, out / "generated")
+    tiles, grids, textures = prepare(root, out, args, meta, index)
+    assets = instantiate(meta, index, args.trellis_url, out / "generated", tiles)
     if args.input:
         plan = json.loads((args.input / "planner.json").read_text(encoding="utf-8-sig"))
     else:
@@ -99,11 +116,29 @@ def main():
             "interaction_planner",
             dict(
                 scene=meta,
+                mode=mode,
+                reference_image=bool(refs),
+                grid_order=list(tiles),
+                objects={
+                    kind: [
+                        [
+                            k,
+                            meta.get("categories", {}).get(k, v),
+                            meta.get("captions", {}).get(k, v),
+                            *assets[k].size.tolist(),
+                        ]
+                        for k, v in meta[kind].items()
+                    ]
+                    for kind in ("large", "small")
+                },
+                generated_keys=[k for k, m in assets.items() if m.generated],
                 sizes={k: m.size.tolist() for k, m in assets.items()},
                 limits=limits.tolist(),
                 templates=json.loads((root / "templates/poses.json").read_text()),
             ),
+            images=refs + grids,
         )
+    plan = normalize_plan(plan, meta, assets)
     results = []
     for i in range(len(plan["layouts"])):
         try:
@@ -112,6 +147,8 @@ def main():
             initial = snapshot(items, proxies)
             start = solver.step(True)[0].tolist()
             history, final = solver.run()
+            if final[2] > 1e-6:
+                raise ValueError("Unresolved visibility constraint")
         except ValueError as error:
             print("Skipping candidate", i, error, flush=True)
             continue
@@ -139,7 +176,16 @@ def main():
     (out / "layout.json").write_text(
         json.dumps(data, indent=2, ensure_ascii=False), encoding="utf8"
     )
-    draw(items, proxies, room, out, not args.no_render, control, control_proxies)
+    draw(
+        items,
+        proxies,
+        room,
+        out,
+        not args.no_render,
+        control,
+        control_proxies,
+        textures,
+    )
 
 
 if __name__ == "__main__":

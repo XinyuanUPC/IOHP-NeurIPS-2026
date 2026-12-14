@@ -1,3 +1,4 @@
+from copy import copy
 import re, random, json
 from pathlib import Path
 import bpy, numpy as np
@@ -104,6 +105,24 @@ class Mesh:
             self.v.tolist(), self.f.tolist(), all_triangles=True
         )
         self.path = path.name
+        self.generated = "longest_m" in spec
+
+    def scaled(self, factor):
+        if factor == 1:
+            return self
+        if not self.generated or factor <= 0 or not np.isfinite(factor):
+            raise ValueError("Invalid scale")
+        mesh = copy(self)
+        mesh.v = self.v * factor
+        mesh.boxes = self.boxes * factor
+        mesh.size = self.size * factor
+        mesh.parts = [(data, m.copy()) for data, m in self.parts]
+        for _, m in mesh.parts:
+            m[:3] *= factor
+        mesh.tree = BVHTree.FromPolygons(
+            mesh.v.tolist(), mesh.f.tolist(), all_triangles=True
+        )
+        return mesh
 
     def show(self, key, pos, yaw):
         root = bpy.data.objects.new(key, None)
@@ -130,7 +149,7 @@ def catalog_index(catalog, front):
     return index
 
 
-def instantiate(meta, index, worker, folder):
+def instantiate(meta, index, worker, folder, images=None):
     rng = random.Random(meta["seed"])
     assets = {}
     for key, q in {**meta["large"], **meta["small"]}.items():
@@ -138,7 +157,10 @@ def instantiate(meta, index, worker, folder):
             size = meta.get("longest_m", {}).get(key)
             if not size or not np.isfinite(size) or size <= 0:
                 raise ValueError(f"Missing positive longest_m for {key}")
-            item = dict(path=generate(worker, q, folder), longest_m=size)
+            item = dict(
+                path=generate(worker, q, folder, (images or {}).get(key)),
+                longest_m=size,
+            )
         else:
             item = rng.choice(index[q]) if q in index else retrieve(q, index, rng)
         if not Path(item["path"]).is_file():

@@ -12,12 +12,22 @@ def material(name, color):
     return m
 
 
-def surface(floor):
+def surface(floor, textures=None):
     m = material("Oak" if floor else "Plaster", (0.68, 0.66, 0.61))
     nodes = m.node_tree.nodes
     link = m.node_tree.links.new
     bs = nodes.get("Principled BSDF")
     coord = nodes.new("ShaderNodeTexCoord")
+    if textures:
+        tex = nodes.new("ShaderNodeTexImage")
+        tex.image = bpy.data.images.load(str(textures[int(floor)]), check_existing=True)
+        tex.projection = "BOX"
+        link(
+            coord.outputs["Object" if textures[2] == "tile" else "Generated"],
+            tex.inputs["Vector"],
+        )
+        link(tex.outputs["Color"], bs.inputs["Base Color"])
+        return m
     noise = nodes.new("ShaderNodeTexNoise")
     noise.inputs["Scale"].default_value = 4 if floor else 92
     scale = nodes.new("ShaderNodeVectorMath")
@@ -92,14 +102,14 @@ def capsule(collection, name, row, mat):
     o.rotation_quaternion = Vector((0, 0, 1)).rotation_difference(b - a)
 
 
-def draw(items, proxies, room, out, render, control, control_proxies):
+def draw(items, proxies, room, out, render, control, control_proxies, textures=None):
     scene = bpy.context.scene
     for o in items.values():
         o.mesh.show(o.id, o.pos, o.yaw)
 
     x, y, z = room
-    wall = surface(False)
-    cube("Floor", (x / 2, y / 2, -0.055), (x, y, 0.11), surface(True))
+    wall = surface(False, textures)
+    cube("Floor", (x / 2, y / 2, -0.055), (x, y, 0.11), surface(True, textures))
     screen = next((q.host for q in proxies if q.kind == "V"), None)
     front = screen.front if screen else np.array([0, -1.0, 0])
     offset = front * 8 + np.cross([0, 0, 1], front) * 4.6

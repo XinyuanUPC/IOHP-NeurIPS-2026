@@ -5,7 +5,7 @@ def bounds(v):
     return np.stack((v.min(0), v.max(0)))
 
 
-def split(v, f, n=32):
+def split(v, f, n=48):
     low, high = bounds(v)
     step = (high - low) / n
     if min(step) < 1e-7:
@@ -32,30 +32,96 @@ def split(v, f, n=32):
         tri = np.concatenate([tri, other])
     cells = np.argwhere(grid)
 
-    def best(x):
-        volume = np.prod(np.ptp(x, axis=0) + 1)
-        score = 0
-        result = None
-        for k in [2, 0, 1]:
-            counts = np.bincount(x[:, k], minlength=n)
-            for j in range(x[:, k].min() + 1, x[:, k].max() + 1):
-                mask = x[:, k] < j
-                a, b = x[mask], x[~mask]
-                gain = volume - sum(np.prod(np.ptp(g, axis=0) + 1) for g in [a, b])
-                if k == 2:
-                    gain *= 1 + abs(counts[j] - counts[j - 1]) / counts.max()
-                if gain > score:
-                    score, result = gain, (a, b)
-        return score, result, x
+    def volume(x):
+        return int(np.prod(np.ptp(x, axis=0) + 1))
 
-    parts = [best(cells)]
+    def slices(x, k):
+        start, end = x[:, k].min(), x[:, k].max()
+        mins = np.full((n, 3), n)
+        maxs = np.full((n, 3), -1)
+        np.minimum.at(mins, x[:, k], x)
+        np.maximum.at(maxs, x[:, k], x)
+
+        def sizes(a, b):
+            return np.prod(
+                np.maximum(
+                    0,
+                    np.maximum.accumulate(b, axis=0)
+                    - np.minimum.accumulate(a, axis=0)
+                    + 1,
+                ),
+                axis=1,
+            )
+
+        costs = sizes(mins, maxs)[:-1] + sizes(mins[::-1], maxs[::-1])[-2::-1]
+        cuts = np.arange(start + 1, end + 1)
+        return cuts, volume(x) - costs[cuts - 1]
+
+    def horizontal(x):
+        best = (0, None)
+        for k in (0, 1):
+            cuts, gain = slices(x, k)
+            if not len(cuts):
+                continue
+            j = np.argmax(gain)
+            if gain[j] > best[0]:
+                best = (gain[j], (k, cuts[j]))
+        return best
+
+    def divide(x, k, j):
+        mask = x[:, k] < j
+        return x[mask], x[~mask]
+
+    def candidate(x, remaining):
+        gain, cut = horizontal(x)
+        score = gain
+        choice = divide(x, *cut) if cut else None
+        for k in (2, 0, 1):
+            cuts, gains = slices(x, k)
+            if not len(cuts):
+                continue
+            counts = np.bincount(x[:, k], minlength=n)
+            if k == 2:
+                layers = np.zeros((n, n, n), bool)
+                layers[tuple(x.T)] = True
+                change = np.count_nonzero(
+                    layers[:, :, cuts] ^ layers[:, :, cuts - 1], axis=(0, 1)
+                )
+                weight = change / max(counts.max(), 1)
+                rank = gains + volume(x) * weight * 0.25
+            else:
+                weight = np.zeros(len(cuts))
+                rank = gains - volume(x) * (counts[cuts] + counts[cuts - 1]) / (
+                    2 * counts.max()
+                )
+            indices = set(np.argsort(rank)[-3:].tolist())
+            indices.add(int(np.argmax(gains)))
+            indices.add(len(cuts) // 2)
+            for idx in sorted(indices):
+                parts = divide(x, k, cuts[idx])
+                merit = gains[idx] * (1 + weight[idx])
+                if merit > score:
+                    choice, score = parts, merit
+                if remaining >= 2:
+                    for side, section in enumerate(parts):
+                        extra, nextcut = horizontal(section)
+                        merit = (gains[idx] + extra) * (1 + weight[idx]) / 2
+                        if extra > 0 and merit > score:
+                            choice = (parts[1 - side], *divide(section, *nextcut))
+                            score = merit
+        return score, choice
+
+    parts = [cells]
     while len(parts) < 8:
-        i = max(range(len(parts)), key=lambda i: parts[i][0])
-        if parts[i][0] <= 0:
+        options = [candidate(x, 8 - len(parts)) for x in parts]
+        i = max(range(len(parts)), key=lambda j: options[j][0])
+        score, children = options[i]
+        if not children:
             break
-        parts.extend(best(x) for x in parts.pop(i)[1])
+        parts.pop(i)
+        parts.extend(children)
     return np.array(
-        [[low + x.min(0) * step, low + (x.max(0) + 1) * step] for _, _, x in parts]
+        [[low + x.min(0) * step, low + (x.max(0) + 1) * step] for x in parts]
     )
 
 

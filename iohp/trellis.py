@@ -1,3 +1,4 @@
+import base64
 import hashlib
 import json
 import struct
@@ -6,17 +7,17 @@ from urllib.parse import quote
 from urllib.request import Request, urlopen
 
 
-def generate(base, text, folder):
+def generate(base, text, folder, image=None):
     base = base.rstrip("/")
     folder.mkdir(parents=True, exist_ok=True)
-    path = folder / (hashlib.sha256(text.encode()).hexdigest() + ".glb")
+    payload = {"input_text": text}
+    if image:
+        payload["input_image"] = base64.b64encode(image.read_bytes()).decode()
+    data = json.dumps(payload).encode()
+    path = folder / (hashlib.sha256(data).hexdigest() + ".glb")
     if path.is_file():
         return path
-    request = Request(
-        base + "/generate",
-        json.dumps({"input_text": text}).encode(),
-        {"Content-Type": "application/json"},
-    )
+    request = Request(base + "/generate", data, {"Content-Type": "application/json"},)
     deadline = time.monotonic() + 900
     while time.monotonic() < deadline:
         with urlopen(request, timeout=90) as response:

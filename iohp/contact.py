@@ -1,7 +1,8 @@
 from dataclasses import dataclass
 import numpy as np
 from mathutils import Vector
-from .body import body, rot, shift, envelope, eye
+from mathutils.bvhtree import BVHTree
+from .body import body, rot, shift, envelope, eye, stand
 from .geometry import hits, bounds, first_contact
 
 
@@ -83,7 +84,9 @@ def initialize(meta, plan, assets, index):
         key, name, kind, preset, wall, *opts = spec
         x, y, yaw = layout
         pos = np.array([x, y, opts[1] if len(opts) > 1 else 0.0], float)
-        o = Item(key, assets[name], pos, yaw, i)
+        o = Item(
+            key, assets[name].scaled(plan.get("scales", {}).get(key, 1)), pos, yaw, i
+        )
         if wall:
             n = (
                 -o.front
@@ -124,15 +127,40 @@ def initialize(meta, plan, assets, index):
         else:
             raise ValueError(kind)
         proxies.append(Proxy(o, kind, pose, h, shift(c, -pos)))
-    from .units import align_units
+    from .units import align_units, refine_units
 
-    place_small(items, proxies, plan, assets, room, meta["seed"] + index)
     align_units(items, proxies, plan, room)
+    place_small(items, proxies, plan, assets, room, meta["seed"] + index)
+    refine_units(items, proxies, plan)
     for key, preset, distance in plan.get("views", []):
         o = items[key]
         pose = plan["poses"][preset]
         c = shift(body(pose, o.yaw), [*o.pos[:2], 0] + o.front * distance)
         proxies.append(Proxy(o, "V", pose, o.yaw, shift(c, -o.pos)))
+    for key, _, _, _, required, *_ in plan["Se"]:
+        if not required:
+            continue
+        o = items[key]
+        if any(q.kind == "V" and q.host is o for q in proxies):
+            continue
+        if o.wall >= 0:
+            from .solver import frustum, front_corners
+
+            boxes = np.vstack(
+                [item.world() for item in items.values() if item is not o]
+            )
+            choices = []
+            for distance in np.linspace(0.6, min(2.4, room[o.wall] - 0.4), 13):
+                c = shift(body(stand, o.yaw), [*o.pos[:2], 0] + o.front * distance)
+                obstruction = np.maximum(
+                    frustum(eye(c), front_corners(o), boxes)[0], 0
+                ).sum()
+                collision = hits(c, boxes)[2].sum()
+                choices.append((obstruction + collision, abs(distance - 1.2), c))
+            c = min(choices, key=lambda item: item[:2])[2]
+            proxies.append(Proxy(o, "V", stand, o.yaw, shift(c, -o.pos)))
+        else:
+            o.viewer = next(q for q in proxies if q.host.id == o.support[0])
     return items, proxies, room
 
 
@@ -156,15 +184,16 @@ def place_small(items, proxies, plan, assets, room, seed):
         name, align, scale, vis, *uv = specs[key]
         if scale != 1:
             raise ValueError("Retrieval scale")
+        mesh = assets[name].scaled(plan.get("scales", {}).get(key, 1))
         if support.startswith("wall"):
             k = int(support[4:])
             yaw = [180, 90, 0, 270][k]
-            size = np.abs(rot(yaw)) @ assets[name].size
+            size = np.abs(rot(yaw)) @ mesh.size
             u, v = uv or [0.5, 0.5]
             p = np.array([room[0] * u, room[1] * u, (room[2] - size[2]) * v])
             axis = [1, 0, 1, 0][k]
             p[axis] = size[axis] / 2 if k in (0, 3) else room[axis] - size[axis] / 2
-            items[key] = Item(key, assets[name], p, yaw, len(items), axis, False)
+            items[key] = Item(key, mesh, p, yaw, len(items), axis, False)
             continue
         candidates = [(support, mode)] + [
             (s, m)
@@ -183,7 +212,7 @@ def place_small(items, proxies, plan, assets, room, seed):
             if units and not uv:
                 uv = [0.5, 0.5]
             obj = try_place(
-                key, assets[name], host, m, align, uv, rng, arms, c, vis, items, room
+                key, mesh, host, m, align, uv, rng, arms, c, vis, items, room
             )
             if obj:
                 items[key] = obj
@@ -203,6 +232,78 @@ def reachable(arm, obj):
     return False
 
 
+def sweep(obj, host, start, direction, limit, allow_clear=False):
+    if limit <= 0:
+        return None
+    moving = obj.mesh
+    fixed = host.mesh
+    if len(moving.f) <= len(fixed.f):
+        vertices = moving.v @ (host.R.T @ obj.R).T
+        faces = moving.f.tolist()
+        delta = host.R.T @ (start - host.pos)
+        velocity = host.R.T @ direction
+        tree = fixed.tree
+    else:
+        vertices = fixed.v @ (obj.R.T @ host.R).T
+        faces = fixed.f.tolist()
+        delta = obj.R.T @ (host.pos - start)
+        velocity = -obj.R.T @ direction
+        tree = moving.tree
+
+    def overlap(t):
+        mesh = BVHTree.FromPolygons(
+            (vertices + delta + t * velocity).tolist(), faces, all_triangles=True
+        )
+        return bool(mesh.overlap(tree))
+
+    if overlap(0):
+        return None
+    hull = vertices @ velocity
+    near = vertices[hull >= hull.max() - 0.002]
+    sample = np.vstack(
+        [near[:: max(1, len(near) // 64)], vertices[:: max(1, len(vertices) // 96)],]
+    )
+    distances = []
+    for pt in sample:
+        hit, _, _, d = tree.ray_cast(Vector(pt + delta), Vector(velocity), limit)
+        if hit is not None:
+            distances.append(d)
+    bound = min(distances, default=limit)
+    step = min(0.012, max(0.001, float(obj.size @ abs(direction)) * 0.25))
+    lo = 0.0
+    hi = min(bound + 0.000025, limit)
+    count = max(1, int(np.ceil(hi / step)))
+    for value in np.linspace(0, hi, count + 1)[1:]:
+        if overlap(value):
+            hi = value
+            break
+        lo = value
+    else:
+        if distances:
+            return start + direction * max(0, bound - 0.00001)
+        return start + direction * limit if allow_clear else None
+    while hi - lo > 0.00002:
+        mid = (lo + hi) * 0.5
+        if overlap(mid):
+            hi = mid
+        else:
+            lo = mid
+    return start + lo * direction
+
+
+def attach(obj, host, start, direction, limit, center):
+    pos = sweep(obj, host, start, direction, limit)
+    if pos is None:
+        return False
+    depth = obj.size @ abs(direction)
+    probe = pos + center - direction * 0.002
+    hit = host.ray(probe, direction)
+    if hit is None or np.linalg.norm(hit - probe) > max(0.008, depth * 0.1):
+        return False
+    obj.pos = pos
+    return True
+
+
 def try_place(key, mesh, host, mode, align, uv, rng, arms, c, vis, items, room):
     w, d, h = host.mesh.size
     up = np.array([0.0, 0.0, 1.0])
@@ -218,10 +319,18 @@ def try_place(key, mesh, host, mode, align, uv, rng, arms, c, vis, items, room):
         x = (u - 0.5) * (w - a)
         if mode == "S":
             start = host.pos + host.R @ np.array([x, (v - 0.5) * (d - b), h + 0.05])
-            p = host.ray(start, -up)
-            if p is None:
+            hit = host.ray(start, -up)
+            if hit is None:
                 continue
-            obj.pos = p
+            if not attach(
+                obj,
+                host,
+                hit + up * min(0.02, max(0.003, z * 0.25)),
+                -up,
+                0.025,
+                np.zeros(3),
+            ):
+                continue
         elif mode == "C":
             entry = host.pos + host.R @ np.array([x, -d / 2 - 0.02, v * h])
             stop = host.ray(entry, -host.front)
@@ -246,7 +355,20 @@ def try_place(key, mesh, host, mode, align, uv, rng, arms, c, vis, items, room):
                 for delta in [-b * 0.4, b * 0.4]
             ):
                 continue
-            obj.pos = shelf
+            headroom = ceiling[2] - shelf[2] - z
+            lift = min(0.015, headroom * 0.5)
+            start = entry + host.front * (b / 2 + 0.005)
+            start[2] = shelf[2] + lift
+            contact = sweep(obj, host, start, -host.front, inset + 0.025 + b / 2, True)
+            if contact is None:
+                continue
+            available = (contact - entry) @ (-host.front)
+            if available < b / 2 + 0.02:
+                continue
+            inserted = entry - host.front * min(inset + 0.02, available - 0.002)
+            inserted[2] = start[2]
+            if not attach(obj, host, inserted, -up, lift + 0.006, np.zeros(3)):
+                continue
         else:
             start = host.pos + host.R @ np.array(
                 [x, -d / 2 - 0.05, v * (h - z) + z / 2]
@@ -254,7 +376,9 @@ def try_place(key, mesh, host, mode, align, uv, rng, arms, c, vis, items, room):
             p = host.ray(start, -host.front)
             if p is None:
                 continue
-            obj.pos = p + host.front * b / 2 - up * z / 2
+            offset = host.front * b / 2 - up * z / 2
+            if not attach(obj, host, start + offset, -host.front, d + 0.06, -offset):
+                continue
         box = obj.world()
         if (box[:, 0] < -1e-5).any() or (box[:, 1] > room).any():
             continue
@@ -266,6 +390,8 @@ def try_place(key, mesh, host, mode, align, uv, rng, arms, c, vis, items, room):
             if o is not host
         ):
             continue
-        if vis and not visible(c, box[0], items.values()):
+        if vis and not visible(
+            c, box[0], [o for o in items.values() if o.group == host.group]
+        ):
             continue
         return obj

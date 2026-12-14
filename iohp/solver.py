@@ -29,6 +29,10 @@ def frustum(origin, rim, boxes, lateral=None):
             np.cross(np.vstack([edges, x, y])[:, None], np.eye(3)).reshape(-1, 3),
         ]
     )
+    if len(rim) == 8:
+        axes = np.vstack(
+            [np.eye(3), np.cross(edges[:, None], np.eye(3)).reshape(-1, 3)]
+        )
     axes = axes[np.linalg.norm(axes, axis=1) > 1e-9]
     axes /= np.linalg.norm(axes, axis=1)[:, None]
     p = points @ axes.T
@@ -114,6 +118,68 @@ class Solver:
                 raise ValueError("Unbound interaction unit")
         self.views = [q for q in proxies if q.kind == "V"]
 
+        self.sight = []
+        for i, obj in enumerate(self.objs):
+            for q in self.views:
+                if q.host is obj:
+                    self.sight.append(
+                        (q, obj, front_corners(obj) - obj.pos, owners != i)
+                    )
+            if hasattr(obj, "viewer"):
+                q = obj.viewer
+                corners = np.array(np.meshgrid(*obj.boxes[0].T)).reshape(3, -1).T
+                self.sight.append(
+                    (
+                        q,
+                        obj,
+                        corners,
+                        (owners != i) & (owners != self.objs.index(q.host)),
+                    )
+                )
+
+    def visibility(self, b, force=None, update=None, conflicts=None):
+        loss = 0.0
+        for q, obj, rim, mask in self.sight:
+            origin = eye(q.world())
+            points = rim + obj.pos
+            if update is not None:
+                origin += update[q.host.group]
+                points += update[obj.group]
+            low = np.minimum(points.min(0), origin)
+            high = np.maximum(points.max(0), origin)
+            ids = np.flatnonzero(
+                mask & (b[:, 1] > low).all(1) & (b[:, 0] < high).all(1)
+            )
+            if not len(ids):
+                continue
+            d, _ = frustum(origin, points, b[ids])
+            blocked = ids[d > 1e-7]
+            loss += np.maximum(d - 1e-7, 0).sum()
+            if conflicts is not None and len(blocked):
+                conflicts.add(obj.group)
+                conflicts.update(self.groups[blocked])
+            if force is None or not len(blocked):
+                continue
+            source = obj.group
+            for g in np.unique(self.groups[blocked]):
+                if g == source:
+                    continue
+                targets = blocked[self.groups[blocked] == g]
+                moves = []
+                for axis in (0, 1):
+                    freedom = self.free[source, axis] + self.free[g, axis]
+                    if not freedom:
+                        continue
+                    _, shift = frustum(origin, points, b[targets], np.eye(3)[axis])
+                    left, right = shift.max(0) + 0.0001
+                    delta = left if left < right else -right
+                    moves.append((abs(delta), axis, delta / freedom))
+                if moves:
+                    _, axis, delta = min(moves)
+                    force[source, axis] += delta
+                    force[g, axis] -= delta
+        return loss
+
     def physical(self, b, force):
         l, h = b[self.main, 0], b[self.main, 1]
         g = self.groups[self.main]
@@ -158,19 +224,7 @@ class Solver:
             outside = np.maximum(-low, 0) - np.maximum(high - self.room, 0)
             loss[1] += abs(outside[:, :2]).sum()
             np.add.at(force, self.sources, outside)
-            for q in self.views:
-                lateral = q.host.R[:, 0]
-                d, displacement = frustum(
-                    eye(q.world()), front_corners(q.host), b, lateral
-                )
-                m = (d > 1e-9) & (self.owners != self.objs.index(q.host))
-                loss[2] += d[m].sum()
-                for g in np.unique(self.groups[m]):
-                    mask = m & (self.groups == g)
-                    left, right = displacement[mask].max(0) + 0.0001
-                    push = lateral * (left if left < right else -right) * 0.5
-                    force[q.host.group] += push
-                    force[g] -= push
+            loss[2] = self.visibility(b, force)
             people = list(walkers(self.primary))
             if people:
                 i, j, d, n = hits(np.vstack(people), b, self.mobile[None])
@@ -181,12 +235,16 @@ class Solver:
     def run(self, joint=True):
         steps = 350 if len(self.primary) > 10 else 200
         history = []
-        best = np.inf
+        best = (True, np.inf, np.inf)
         for t in range(steps):
             loss, force = self.step(joint and t >= 50)
+            if joint and t < 50:
+                positions = np.array([o.pos for o in self.objs])
+                loss[2] = self.visibility(self.local + positions[self.owners, None])
             history.append(loss.tolist())
-            if t >= 50 and loss.sum() < best:
-                best = loss.sum()
+            rank = (loss[2] > 1e-6, loss[2], loss.sum())
+            if t >= 50 and rank < best:
+                best = rank
                 saved = [o.pos.copy() for o in self.objs]
             update = force * np.minimum(
                 0.28,
@@ -203,10 +261,26 @@ class Solver:
             if np.any(lower > upper + 1e-7):
                 raise ValueError("Interaction unit does not fit inside the room")
             update = np.clip(update, lower, upper) * self.free
+            if joint and self.sight and loss[2] <= 1e-6:
+                b = self.local + np.array([o.pos for o in self.objs])[self.owners, None]
+                for attempt in range(10):
+                    conflicts = set()
+                    if (
+                        self.visibility(
+                            b + update[self.groups, None],
+                            update=update,
+                            conflicts=conflicts,
+                        )
+                        <= 1e-6
+                    ):
+                        break
+                    update[list(conflicts)] *= 0.5 if attempt < 7 else 0.0
+                else:
+                    update.fill(0.0)
             for o in self.objs:
                 o.pos += update[o.group]
         loss, _ = self.step(joint)
-        if loss.sum() > best:
+        if (loss[2] > 1e-6, loss[2], loss.sum()) > best:
             for o, p in zip(self.objs, saved):
                 o.pos = p
         return history, self.step(joint)[0].tolist()

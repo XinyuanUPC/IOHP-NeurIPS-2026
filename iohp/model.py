@@ -1,10 +1,21 @@
+import base64, mimetypes
+from .schema import validate_scene
 import json
 import os
 from urllib.request import Request, urlopen
 
 
 # The authors used a local API. This API adapter has not been tested against a live model service.
-def complete(instructions, payload):
+def complete(instructions, payload, images=()):
+    content = json.dumps(payload, ensure_ascii=False)
+    if images:
+        content = [dict(type="text", text=content)]
+        for p in images:
+            mime = mimetypes.guess_type(str(p))[0]
+            if mime not in ("image/png", "image/jpeg", "image/webp"):
+                raise ValueError("Expected PNG, JPEG or WebP")
+            url = f"data:{mime};base64," + base64.b64encode(p.read_bytes()).decode()
+            content.append(dict(type="image_url", image_url=dict(url=url)))
     base = os.environ["IOHP_API_BASE"].rstrip("/")
     model = os.environ["IOHP_MODEL"]
     headers = {"Content-Type": "application/json"}
@@ -15,7 +26,7 @@ def complete(instructions, payload):
         "model": model,
         "messages": [
             {"role": "system", "content": instructions},
-            {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
+            {"role": "user", "content": content},
         ],
         "response_format": {"type": "json_object"},
     }
@@ -28,9 +39,12 @@ def complete(instructions, payload):
     return result
 
 
-def run_stage(root, out, stage, payload):
+def run_stage(root, out, stage, payload, images=()):
     prompt = (root / "prompts" / (stage + ".txt")).read_text(encoding="utf8")
-    obj = complete(prompt, payload)
+    prompt += "\n\nJSON serialization and runtime constraints\n" + (
+        root / "prompts/format" / (stage + ".txt")
+    ).read_text(encoding="utf8")
+    obj = complete(prompt, payload, images)
     name = "parser" if stage == "scene_parser" else "planner"
     if name == "parser":
         obj["request"] = payload["request"]
@@ -41,7 +55,8 @@ def run_stage(root, out, stage, payload):
             raise ValueError("Invalid room or missing furniture")
         if obj["large"].keys() & obj["small"].keys():
             raise ValueError("Asset keys must be unique")
-    elif not obj["layouts"] or not obj["Pr"]:
+        validate_scene(obj, payload)
+    elif not obj["Pr"]:
         raise ValueError("Missing furniture or candidate layouts")
     (out / (name + ".json")).write_text(
         json.dumps(obj, indent=2, ensure_ascii=False), encoding="utf8"
